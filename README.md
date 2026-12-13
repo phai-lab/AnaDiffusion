@@ -248,7 +248,8 @@ Compositional training hyperparameters (`configs/train/ours/whole_brain_composit
 | `part_t_ratio` | 5.0 | Part regeneration strength during training: t_part = min(part_t_ratio * t_inj, T - 1) |
 | `part_ddim_steps` | 100 | DDIM steps of the part experts (the refinement starts at the grid point below t_part) |
 | `seam_width` | 2 | Half-width of the seam band in latent voxels |
-| `lambda_seam` | 0.5 | Weight of the seam loss relative to the standard denoising loss |
+| `lambda_seam` | 0.5 | Weight of the seam loss on the scaffold-injected latent, relative to the standard denoising loss |
+| `lambda_seam_denoise` | 0.1 | Weight of the standard denoising loss on the seam band for samples with t <= t_inj |
 | `cerebellum_erosion` | 4 | Erosion in voxels of the cerebellar-brainstem support before assembly |
 | `feather_sigma` | 1.5 | Gaussian feathering of the part supports in voxels |
 | `lr`, `warmup_steps`, `grad_clip`, `max_steps` | 1e-5, 250, 1.0, 5000 | AdamW optimisation |

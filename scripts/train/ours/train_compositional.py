@@ -9,7 +9,9 @@ scaffold-injected latents while the autoencoders and part LDMs stay frozen:
     t_part = part_t_ratio * t_inj, assembled, re-encoded, and injected;
   * the denoiser predicts the noise of the injected latent; the loss is taken on
     the seam band around the part boundaries with the training scan as target,
-    weighted by min(1, 1/SNR_t), and added to the standard denoising loss.
+    weighted by min(1, 1/SNR_t), and added to the standard denoising loss;
+  * on the same seam band, the standard denoising loss of the samples with
+    t <= t_inj is added once more, weighted by min(1, 1/SNR_t).
 
 Single GPU:
     python scripts/train/ours/train_compositional.py --config configs/train/ours/whole_brain_compositional_spacing1p5.json
@@ -80,6 +82,7 @@ DEFAULTS = {
     "part_ddim_steps": 100,
     "seam_width": 2,
     "lambda_seam": 0.5,
+    "lambda_seam_denoise": 0.1,
     "cerebellum_erosion": 4,
     "feather_sigma": 1.5,
     "tissue_margin": 0.1,
@@ -286,7 +289,7 @@ def main():
 
     unet = whole_unet
     if world_size > 1:
-        unet = DDP(whole_unet, device_ids=[device.index], broadcast_buffers=False)
+        unet = DDP(whole_unet, device_ids=[device.index], broadcast_buffers=False, find_unused_parameters=True)
     optimizer = torch.optim.AdamW(whole_unet.parameters(), lr=float(args.lr), weight_decay=float(args.weight_decay))
     scaler = torch.amp.GradScaler("cuda", enabled=amp)
     scheduler = models.build_ddpm_scheduler()
@@ -348,7 +351,13 @@ def main():
         residual = (eps_inj.float() - eps_target) * seam
         loss_seam = weight * residual.pow(2).sum() / (seam.sum() * z0.shape[1] + 1e-6)
 
-        loss = loss_std + float(args.lambda_seam) * loss_seam
+        # Standard denoising loss on the seam band for the samples with t <= t_inj.
+        band = seam * (t <= t_inj).float().view(-1, 1, 1, 1, 1)
+        weight_t = snr_weight(abar[t]).view(-1, 1, 1, 1, 1)
+        residual_std = (eps.float() - noise) * band
+        loss_seam_denoise = (weight_t * residual_std.pow(2)).sum() / (band.sum() * z0.shape[1] + 1e-6)
+
+        loss = loss_std + float(args.lambda_seam) * loss_seam + float(args.lambda_seam_denoise) * loss_seam_denoise
         lr_scale = min(1.0, (step + 1) / max(1, int(args.warmup_steps)))
         for group in optimizer.param_groups:
             group["lr"] = float(args.lr) * lr_scale
@@ -362,11 +371,22 @@ def main():
 
         loss_value = mean_across_ranks(loss)
         std_value, seam_value = mean_across_ranks(loss_std), mean_across_ranks(loss_seam)
+        seam_denoise_value = mean_across_ranks(loss_seam_denoise)
         if rank == 0:
             progress.set_description(f"step {global_step}/{int(args.max_steps)}")
-            progress.set_postfix(loss=f"{loss_value:.4f}", std=f"{std_value:.4f}", seam=f"{seam_value:.4f}", t_inj=t_inj)
+            progress.set_postfix(
+                loss=f"{loss_value:.4f}", std=f"{std_value:.4f}", seam=f"{seam_value:.4f}", seam_dn=f"{seam_denoise_value:.4f}", t_inj=t_inj
+            )
             progress.update(1)
-            log.append({"step": global_step, "loss": loss_value, "loss_std": std_value, "loss_seam": seam_value})
+            log.append(
+                {
+                    "step": global_step,
+                    "loss": loss_value,
+                    "loss_std": std_value,
+                    "loss_seam": seam_value,
+                    "loss_seam_denoise": seam_denoise_value,
+                }
+            )
 
             if args.val_every > 0 and global_step % int(args.val_every) == 0:
                 val = validation_loss(whole_unet, injector, val_loader, scheduler, int(args.val_batches), device, amp)
